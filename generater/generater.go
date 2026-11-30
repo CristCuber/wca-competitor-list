@@ -1,21 +1,16 @@
 package generater
 
 import (
-	"bufio"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -70,6 +65,40 @@ func (r *Result) CompetitionURL() string {
 	return "https://www.worldcubeassociation.org/competitions/" + url.PathEscape(r.CompetitionID)
 }
 
+// RegistrationsURL is the WCA page where the competition's organizers and
+// Delegates edit its registrations, and so the competitors' names.
+func (r *Result) RegistrationsURL() string {
+	return r.CompetitionURL() + "/edit/registrations"
+}
+
+// PreviewFile is the file to show first: the one with the given key if it
+// has competitors, else the first file that has any, else the first file.
+func (r *Result) PreviewFile(key string) File {
+	if f, ok := r.File(key); ok && len(f.Rows) > 0 {
+		return f
+	}
+	for _, f := range r.Files {
+		if len(f.Rows) > 0 {
+			return f
+		}
+	}
+	return r.Files[0]
+}
+
+// ParseCompetitionID takes what a person typed: a competition id, or a link
+// to the competition's WCA page (any page under it), whose id it returns.
+func ParseCompetitionID(s string) string {
+	s = strings.TrimSpace(s)
+	const marker = "/competitions/"
+	if i := strings.Index(s, marker); i >= 0 {
+		s = s[i+len(marker):]
+		if j := strings.IndexAny(s, "/?#"); j >= 0 {
+			s = s[:j]
+		}
+	}
+	return s
+}
+
 // File returns the file with the given key.
 func (r *Result) File(key string) (File, bool) {
 	for _, f := range r.Files {
@@ -80,92 +109,28 @@ func (r *Result) File(key string) (File, bool) {
 	return File{}, false
 }
 
-type Gen struct {
-	client  *http.Client
-	wcifURL string // with %s for the competition id
+// ErrNoID is returned when no competition id was entered.
+var ErrNoID = errors.New("no competition id entered")
+
+// WCIFURL is the address of a competition's public WCIF.
+func WCIFURL(id string) string {
+	return fmt.Sprintf(wcifURL, url.PathEscape(id))
 }
 
-func NewGenerater() *Gen {
-	return &Gen{client: &http.Client{Timeout: 30 * time.Second}, wcifURL: wcifURL}
-}
-
-// Generate downloads the public WCIF of a competition and builds its check-in files.
-func (g *Gen) Generate(id string) (*Result, error) {
-	comp, err := g.fetchCompetition(id)
-	if err != nil {
-		return nil, err
+// ParseWCIF builds the check-in files of a competition from the answer to
+// a request for its public WCIF: the HTTP status and the body.
+func ParseWCIF(id string, status int, body io.Reader) (*Result, error) {
+	if status != 200 {
+		return nil, fmt.Errorf("cannot get wcif of %q (HTTP %d): check the competition id", id, status)
 	}
-	return build(comp), nil
-}
-
-// GenerateNameList asks for a competition id on the terminal and writes the
-// check-in PDFs next to the executable.
-func (g *Gen) GenerateNameList() error {
-	id, err := readCompetitionID(os.Stdin)
-	if err != nil {
-		return err
-	}
-	res, err := g.Generate(id)
-	if err != nil {
-		return err
-	}
-	fmt.Println("this competition is " + res.CompetitionID)
-	for _, n := range res.NameIssues {
-		fmt.Printf("++++++++ [error] competitor %d has wrong name: %s. %s (%s)\n", n.RegistrantID, n.Name, n.Problem, n.Fix)
-	}
-	if len(res.NameIssues) > 0 {
-		fmt.Println("These competitors are left out of the files: fix their names on the WCA website and run again.")
-	}
-
-	exePath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("find executable folder: %w", err)
-	}
-	for _, f := range res.Files {
-		if err := writePDFFile(filepath.Join(filepath.Dir(exePath), f.Name), f); err != nil {
-			return fmt.Errorf("write %s: %w", f.Name, err)
-		}
-	}
-	return nil
-}
-
-func readCompetitionID(r io.Reader) (string, error) {
-	fmt.Print("Enter competition id: ")
-	sc := bufio.NewScanner(r)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return "", fmt.Errorf("read competition id: %w", err)
-		}
-	}
-	id := strings.TrimSpace(sc.Text())
-	if id == "" {
-		return "", errors.New("no competition id entered")
-	}
-	return id, nil
-}
-
-func (g *Gen) fetchCompetition(id string) (*Competition, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return nil, errors.New("no competition id entered")
-	}
-	resp, err := g.client.Get(fmt.Sprintf(g.wcifURL, url.PathEscape(id)))
-	if err != nil {
-		return nil, fmt.Errorf("call wcif: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cannot get wcif of %q (HTTP %d): check the competition id", id, resp.StatusCode)
-	}
-
 	var comp Competition
-	if err := json.NewDecoder(resp.Body).Decode(&comp); err != nil {
+	if err := json.NewDecoder(body).Decode(&comp); err != nil {
 		return nil, fmt.Errorf("parse wcif: %w", err)
 	}
 	if comp.ID == "" {
 		return nil, fmt.Errorf("wcif of %q has no competition id", id)
 	}
-	return &comp, nil
+	return build(&comp), nil
 }
 
 // build sorts the accepted competitors by name and puts each one in one of
@@ -289,23 +254,14 @@ func firstLetter(s string) string {
 	return string(unicode.ToUpper(r))
 }
 
-func writePDFFile(path string, f File) error {
-	out, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	if err := WritePDF(out, f); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
-}
-
 // WritePDF renders a check-in file as an A4 PDF.
 func WritePDF(w io.Writer, f File) error {
 	pdf := gofpdf.New("P", "mm", "A4", "")
 	pdf.AddUTF8FontFromBytes(font, "", notoSans)
 	pdf.AddUTF8FontFromBytes(font, "B", notoSansBold)
+	// PDF viewers show the title, which matters when the PDF has no file
+	// name of its own (the browser version shows it from a blob: URL).
+	pdf.SetTitle(f.Name, true)
 
 	pdf.SetHeaderFunc(func() {
 		pdf.SetY(10)

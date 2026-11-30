@@ -3,9 +3,8 @@
 package web
 
 import (
-	"archive/zip"
 	"bytes"
-	_ "embed"
+	"embed"
 	"fmt"
 	"html/template"
 	"log"
@@ -25,6 +24,12 @@ import (
 var indexHTML string
 
 var page = template.Must(template.New("index").Parse(indexHTML))
+
+// assets holds the style sheet and theme script, shared with the GitHub
+// Pages site (see site/build.sh).
+//
+//go:embed assets
+var assets embed.FS
 
 // cacheTTL is how long a fetched competition is reused for previews and
 // downloads. Submitting the form always fetches it again.
@@ -53,6 +58,7 @@ func Handler(gen Generator) http.Handler {
 	mux.HandleFunc("/", s.index)
 	mux.HandleFunc("/pdf", s.pdf)
 	mux.HandleFunc("/zip", s.zip)
+	mux.Handle("/assets/", http.FileServer(http.FS(assets)))
 	return mux
 }
 
@@ -106,7 +112,7 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	data := pageData{ID: strings.TrimSpace(q.Get("id")), Columns: generater.Columns}
+	data := pageData{ID: generater.ParseCompetitionID(q.Get("id")), Columns: generater.Columns}
 	if data.ID != "" {
 		res, err := s.result(data.ID, q.Get("refresh") != "")
 		if err != nil {
@@ -114,10 +120,7 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 		} else {
 			data.Result = res
 			data.ID = res.CompetitionID
-			var ok bool
-			if data.Current, ok = res.File(q.Get("file")); !ok {
-				data.Current = res.Files[0]
-			}
+			data.Current = res.PreviewFile(q.Get("file"))
 		}
 	}
 
@@ -134,7 +137,7 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 // (download=1) so the browser saves it with its own download manager.
 func (s *server) pdf(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	res, err := s.result(strings.TrimSpace(q.Get("id")), false)
+	res, err := s.result(generater.ParseCompetitionID(q.Get("id")), false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -159,29 +162,18 @@ func (s *server) pdf(w http.ResponseWriter, r *http.Request) {
 
 // zip serves all check-in PDFs of a competition in one zip file.
 func (s *server) zip(w http.ResponseWriter, r *http.Request) {
-	res, err := s.result(strings.TrimSpace(r.URL.Query().Get("id")), false)
+	res, err := s.result(generater.ParseCompetitionID(r.URL.Query().Get("id")), false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
 	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, f := range res.Files {
-		fw, err := zw.CreateHeader(&zip.FileHeader{Name: f.Name, Method: zip.Deflate, Modified: time.Now()})
-		if err == nil {
-			err = generater.WritePDF(fw, f)
-		}
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-	if err := zw.Close(); err != nil {
+	if err := generater.WriteZip(&buf, res.Files); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	send(w, "application/zip", "attachment", res.CompetitionID+"-check-in.zip", &buf)
+	send(w, "application/zip", "attachment", res.ZipName(), &buf)
 }
 
 func send(w http.ResponseWriter, contentType, disposition, filename string, body *bytes.Buffer) {
