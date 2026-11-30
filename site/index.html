@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WCA Competitor List</title>
+<meta name="description" content="Build the check-in lists of a WCA competition as PDFs, right in your browser.">
+<script src="assets/theme.js"></script>
+<link rel="stylesheet" href="assets/style.css">
+<script src="wasm_exec.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <div class="top">
+  <h1>WCA Competitor List</h1>
+  <div class="theme" role="group" aria-label="Color theme">
+  <button type="button" data-set-theme="light" aria-label="Bright mode" title="Bright mode">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+  </button>
+  <button type="button" data-set-theme="dark" aria-label="Dark mode" title="Dark mode">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+  </button>
+  </div>
+  </div>
+  <p class="sub">Enter a competition ID to build its check-in lists, preview them, then download the PDFs.</p>
+
+  <form id="search">
+    <input type="text" name="id" placeholder="e.g. AyutthayaCubeOpen2026" aria-label="Competition ID or WCA link" aria-describedby="id-hint" required>
+    <button class="btn" type="submit" disabled>Starting…</button>
+  </form>
+  <p class="hint" id="id-hint">The ID is the last part of the competition's WCA page URL. You can also paste the whole link.</p>
+
+  <div id="error"></div>
+  <div id="result"></div>
+
+  <p class="hint foot">Everything runs in your browser: the competitor list comes straight from the WCA website, and the PDFs are made on this device.</p>
+</main>
+<noscript><p class="box error">This page needs JavaScript.</p></noscript>
+</body>
+</html>

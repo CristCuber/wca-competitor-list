@@ -1,12 +1,10 @@
 package generater
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"io"
 	"reflect"
 	"regexp"
 	"strings"
@@ -193,83 +191,113 @@ func TestResultFileAndURL(t *testing.T) {
 	if got, want := res.CompetitionURL(), "https://www.worldcubeassociation.org/competitions/My%20Comp"; got != want {
 		t.Errorf("CompetitionURL() = %q, want %q", got, want)
 	}
+	if got, want := res.RegistrationsURL(), "https://www.worldcubeassociation.org/competitions/My%20Comp/edit/registrations"; got != want {
+		t.Errorf("RegistrationsURL() = %q, want %q", got, want)
+	}
 }
 
-func TestReadCompetitionID(t *testing.T) {
-	tests := []struct {
-		in, want string
-		wantErr  bool
-	}{
-		{"MyComp2026\n", "MyComp2026", false},
-		{"  MyComp2026  \r\n", "MyComp2026", false},
-		{"MyComp2026", "MyComp2026", false}, // no newline at the end
-		{"\n", "", true},
-		{"   \n", "", true},
-		{"", "", true}, // end of input
+func TestParseCompetitionID(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"TestOpen2026", "TestOpen2026"},
+		{"  TestOpen2026 \n", "TestOpen2026"},
+		{"https://www.worldcubeassociation.org/competitions/TestOpen2026", "TestOpen2026"},
+		{"https://www.worldcubeassociation.org/competitions/TestOpen2026/", "TestOpen2026"},
+		{"www.worldcubeassociation.org/competitions/TestOpen2026/registrations", "TestOpen2026"},
+		{"https://www.worldcubeassociation.org/competitions/TestOpen2026?tab=events#top", "TestOpen2026"},
+		{"https://www.worldcubeassociation.org/competitions/TestOpen2026#general-info", "TestOpen2026"},
+		{"", ""},
 	}
 	for _, tt := range tests {
-		got, err := readCompetitionID(strings.NewReader(tt.in))
-		if got != tt.want || (err != nil) != tt.wantErr {
-			t.Errorf("readCompetitionID(%q) = %q, %v; want %q, error %v", tt.in, got, err, tt.want, tt.wantErr)
+		if got := ParseCompetitionID(tt.in); got != tt.want {
+			t.Errorf("ParseCompetitionID(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
 
-// wcifServer stands in for the WCA API.
-func wcifServer(t *testing.T) (*Gen, *[]string) {
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.EscapedPath())
-		switch r.URL.Path {
-		case "/OkComp2026":
-			fmt.Fprint(w, `{"id":"OkComp2026","persons":[
-				{"name":"Anna Smith","wcaUserId":1,"wcaId":"2015SMIT01","registrantId":1,"countryIso2":"US","gender":"f",
-				 "registration":{"wcaRegistrationId":10,"eventIds":["333"],"status":"accepted","isCompeting":true},
-				 "assignments":[{"activityId":1,"stationNumber":null,"assignmentCode":"competitor"}],
-				 "personalBests":[{"eventId":"333","best":900,"worldRanking":1,"continentalRanking":1,"nationalRanking":1,"type":"single"}]},
-				{"name":"Bea Brown","wcaUserId":2,"wcaId":null,"registrantId":2,"countryIso2":"TH","gender":"f","registration":null}],
-				"events":[{"id":"333","rounds":[{"id":"333-r1","format":"a","cutoff":{"numberOfAttempts":2,"attemptResult":3000},"timeLimit":null,"advancementCondition":null}]}]}`)
-		case "/Bad Json":
-			fmt.Fprint(w, `{"id":`)
-		case "/NoID":
-			fmt.Fprint(w, `{"persons":[]}`)
-		default:
-			http.NotFound(w, r)
+func TestPreviewFile(t *testing.T) {
+	rows := [][]string{{"1"}}
+	res := &Result{Files: []File{{Key: "first-timer"}, {Key: "returner", Rows: rows}, {Key: "other", Rows: rows}}}
+	tests := []struct{ key, want string }{
+		{"other", "other"},          // asked for and has competitors
+		{"first-timer", "returner"}, // asked for but empty: first with competitors
+		{"", "returner"},
+		{"nope", "returner"},
+	}
+	for _, tt := range tests {
+		if got := res.PreviewFile(tt.key).Key; got != tt.want {
+			t.Errorf("PreviewFile(%q) = %q, want %q", tt.key, got, tt.want)
 		}
-	}))
-	t.Cleanup(srv.Close)
-	return &Gen{client: srv.Client(), wcifURL: srv.URL + "/%s"}, &paths
+	}
+	empty := &Result{Files: []File{{Key: "first-timer"}, {Key: "returner"}}}
+	if got := empty.PreviewFile("returner").Key; got != "first-timer" {
+		t.Errorf("all empty: PreviewFile = %q, want the first file", got)
+	}
 }
 
-func TestGenerate(t *testing.T) {
-	g, paths := wcifServer(t)
-
-	t.Run("real-looking WCIF with fields of other types", func(t *testing.T) {
-		res, err := g.Generate("  OkComp2026 ")
+func TestWriteZip(t *testing.T) {
+	files := []File{
+		{Key: "first-timer", Name: "C-check-in-first-timer.pdf", Rows: [][]string{{"1", "", "Anna Smith", "Female", "TH", "", ""}}},
+		{Key: "returner", Name: "C-check-in-returner.pdf"},
+	}
+	var buf bytes.Buffer
+	if err := WriteZip(&buf, files); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 2 {
+		t.Fatalf("zip holds %d files, want 2", len(zr.File))
+	}
+	for i, f := range zr.File {
+		if f.Name != files[i].Name {
+			t.Errorf("file %d is %q, want %q", i, f.Name, files[i].Name)
+		}
+		rc, err := f.Open()
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, _ := res.File("returner")
-		if res.CompetitionID != "OkComp2026" || len(f.Rows) != 1 || f.Rows[0][2] != "Anna Smith" {
-			t.Errorf("unexpected result %+v", res)
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if !bytes.HasPrefix(data, []byte("%PDF-")) {
+			t.Errorf("%s is not a PDF", f.Name)
 		}
-	})
+	}
+	if got := (&Result{CompetitionID: "C"}).ZipName(); got != "C-check-in.zip" {
+		t.Errorf("ZipName() = %q", got)
+	}
+}
 
-	errorTests := []struct{ id, errContains string }{
-		{"NoSuchComp", "HTTP 404"},
-		{"Bad Json", "parse wcif"},
-		{"NoID", "no competition id"},
-		{"   ", "no competition id entered"},
+func TestWCIFURL(t *testing.T) {
+	if got, want := WCIFURL("My Comp"), "https://www.worldcubeassociation.org/api/v0/competitions/My%20Comp/wcif/public"; got != want {
+		t.Errorf("WCIFURL() = %q, want %q", got, want)
+	}
+}
+
+func TestParseWCIF(t *testing.T) {
+	res, err := ParseWCIF("OkComp2026", 200, strings.NewReader(`{"id":"OkComp2026","persons":[
+		{"name":"Anna Smith","wcaId":"2015SMIT01","registrantId":1,"countryIso2":"US","gender":"f","registration":{"status":"accepted"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := res.File("returner"); res.CompetitionID != "OkComp2026" || len(f.Rows) != 1 {
+		t.Errorf("unexpected result %+v", res)
+	}
+
+	errorTests := []struct {
+		status          int
+		body, errSubstr string
+	}{
+		{404, "Not found", `cannot get wcif of "C" (HTTP 404)`},
+		{500, "", "HTTP 500"},
+		{200, `{"id":`, "parse wcif"},
+		{200, `{"persons":[]}`, `wcif of "C" has no competition id`},
 	}
 	for _, tt := range errorTests {
-		if _, err := g.Generate(tt.id); err == nil || !strings.Contains(err.Error(), tt.errContains) {
-			t.Errorf("Generate(%q) error = %v, want it to contain %q", tt.id, err, tt.errContains)
+		if _, err := ParseWCIF("C", tt.status, strings.NewReader(tt.body)); err == nil || !strings.Contains(err.Error(), tt.errSubstr) {
+			t.Errorf("ParseWCIF(%d, %q) error = %v, want it to contain %q", tt.status, tt.body, err, tt.errSubstr)
 		}
-	}
-
-	want := []string{"/OkComp2026", "/NoSuchComp", "/Bad%20Json", "/NoID"} // the blank id is not sent
-	if !reflect.DeepEqual(*paths, want) {
-		t.Errorf("requested paths = %v, want %v", *paths, want)
 	}
 }
 
@@ -365,17 +393,18 @@ func TestWritePDF(t *testing.T) {
 	}
 }
 
-func TestWritePDFFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "out.pdf")
-	if err := writePDFFile(path, File{Name: "out.pdf", Rows: rowsNamed("Anna Smith")}); err != nil {
+func TestWritePDFTitle(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WritePDF(&buf, File{Name: "C-check-in-returner.pdf"}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || !bytes.HasPrefix(data, []byte("%PDF-")) {
-		t.Errorf("written file is not a PDF (err %v)", err)
+	// gofpdf writes a UTF-8 title as UTF-16BE with a byte order mark.
+	var title bytes.Buffer
+	title.WriteString("/Title (\xfe\xff")
+	for _, r := range "C-check-in-returner.pdf" {
+		title.Write([]byte{0, byte(r)})
 	}
-	if err := writePDFFile(filepath.Join(dir, "missing", "out.pdf"), File{}); err == nil {
-		t.Error("writing into a missing folder did not fail")
+	if !bytes.Contains(buf.Bytes(), title.Bytes()) {
+		t.Error("the PDF has no title with the file name")
 	}
 }

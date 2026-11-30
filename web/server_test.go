@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -24,10 +25,30 @@ func (f *fakeGen) Generate(id string) (*generater.Result, error) {
 	f.mu.Lock()
 	f.calls[id]++
 	f.mu.Unlock()
-	if id != "TestOpen2026" {
+	row := func(id, wcaID, name string) []string { return []string{id, wcaID, name, "Male", "TH", "", ""} }
+	switch id {
+	case "TestOpen2026":
+	case "NoFirstTimer2026": // no first-timers, one returner, one wrong name
+		return &generater.Result{
+			CompetitionID: id,
+			Files: []generater.File{
+				{Key: "first-timer", Label: "First-timer", Name: id + "-check-in-first-timer.pdf"},
+				{Key: "returner", Label: "Returner", Name: id + "-check-in-returner.pdf",
+					Rows: [][]string{row("3", "2015SMIT01", "Carl Smith")}},
+			},
+			NameIssues: []generater.NameIssue{{RegistrantID: 4, Name: "Mono", Problem: "No surname", Fix: "Add the surname"}},
+		}, nil
+	case "NoOne2026": // nobody accepted yet
+		return &generater.Result{
+			CompetitionID: id,
+			Files: []generater.File{
+				{Key: "first-timer", Label: "First-timer", Name: id + "-check-in-first-timer.pdf"},
+				{Key: "returner", Label: "Returner", Name: id + "-check-in-returner.pdf"},
+			},
+		}, nil
+	default:
 		return nil, errors.New(`cannot get wcif of "` + id + `" (HTTP 404): check the competition id`)
 	}
-	row := func(id, wcaID, name string) []string { return []string{id, wcaID, name, "Male", "TH", "", ""} }
 	return &generater.Result{
 		CompetitionID: "TestOpen2026",
 		Files: []generater.File{
@@ -71,7 +92,8 @@ func TestIndexWithoutID(t *testing.T) {
 		t.Fatalf("status %d, content type %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 	body := rec.Body.String()
-	assertContains(t, body, `name="id"`, "Load competition", `data-set-theme="light"`, `data-set-theme="dark"`)
+	assertContains(t, body, `name="id"`, "Load competition", `data-set-theme="light"`, `data-set-theme="dark"`,
+		"You can also paste the whole link", "autofocus")
 	if strings.Contains(body, "Download both") || len(gen.calls) != 0 {
 		t.Error("a competition was loaded without an id")
 	}
@@ -87,7 +109,23 @@ func TestIndexWithCompetition(t *testing.T) {
 			`2 <span`, `1 <span`,
 			`href="/pdf?id=TestOpen2026&file=first-timer&download=1"`,
 			`href="/pdf?id=TestOpen2026&file=returner&download=1"`,
-			`href="/zip?id=TestOpen2026"`, `download="TestOpen2026-check-in.zip"`, "Download both")
+			`href="/zip?id=TestOpen2026"`, `download="TestOpen2026-check-in.zip"`, "Download both",
+			"2 <span>competitors</span>", "1 <span>competitor</span>")
+	})
+
+	t.Run("the previewed file is marked, the other one links to its preview", func(t *testing.T) {
+		assertContains(t, body,
+			`<a class="btn ghost" href="#preview" aria-current="true">Previewing</a>`,
+			`<a class="btn ghost" href="/?id=TestOpen2026&file=returner#preview">Preview</a>`)
+		if strings.Contains(body, `file=first-timer#preview`) {
+			t.Error("the previewed file still links to its own preview")
+		}
+	})
+
+	t.Run("the input is not focused once a competition is shown", func(t *testing.T) {
+		if strings.Contains(body, "autofocus") {
+			t.Error("input has autofocus on the result page")
+		}
 	})
 
 	t.Run("first file is previewed by default", func(t *testing.T) {
@@ -96,9 +134,12 @@ func TestIndexWithCompetition(t *testing.T) {
 
 	t.Run("wrong names are listed with the fix and the WCA link", func(t *testing.T) {
 		assertContains(t, body,
-			"2 first-timer name(s) must be fixed on the WCA website first",
+			"<h2>2 first-timer names must be fixed on the WCA website first</h2>",
+			`<div class="scroll"><table>`,
 			"not in the check-in files", "Mono", "No surname", "Add the surname after the first name",
-			`href="https://www.worldcubeassociation.org/competitions/TestOpen2026"`)
+			`href="https://www.worldcubeassociation.org/competitions/TestOpen2026"`,
+			`href="https://www.worldcubeassociation.org/competitions/TestOpen2026/edit/registrations"`,
+			"Edit registrations on WCA")
 	})
 
 	t.Run("names are HTML-escaped", func(t *testing.T) {
@@ -118,6 +159,53 @@ func TestIndexSelectsPreviewFile(t *testing.T) {
 	assertContains(t, body, `<iframe src="/pdf?id=TestOpen2026&file=first-timer"`)
 }
 
+func TestIndexEmptyFile(t *testing.T) {
+	h, _ := newTestServer()
+	for _, url := range []string{"/?id=NoFirstTimer2026&refresh=1", "/?id=NoFirstTimer2026&file=first-timer"} {
+		body := get(t, h, url).Body.String()
+		// The empty first-timer list is not previewed, even when asked for.
+		assertContains(t, body,
+			`<iframe src="/pdf?id=NoFirstTimer2026&file=returner"`,
+			"0 <span>competitors</span>", "No competitors in this list",
+			`href="/pdf?id=NoFirstTimer2026&file=returner&download=1"`,
+			"1 first-timer name must be fixed on the WCA website first")
+		for _, bad := range []string{"file=first-timer&download=1", "file=first-timer#preview"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("%s: the empty list has a link %q", url, bad)
+			}
+		}
+	}
+}
+
+func TestIndexNoCompetitors(t *testing.T) {
+	h, _ := newTestServer()
+	body := get(t, h, "/?id=NoOne2026&refresh=1").Body.String()
+	assertContains(t, body, "has no accepted competitors yet", "No competitors in this list")
+	for _, bad := range []string{"<iframe", "Download both", "download=1"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("page has %q although there is nothing to download", bad)
+		}
+	}
+	if strings.Contains(body, "must be fixed") || strings.Contains(body, "/edit/registrations") {
+		t.Error("name issues or the registrations link shown when there are none")
+	}
+}
+
+func TestIndexAcceptsWCALink(t *testing.T) {
+	h, gen := newTestServer()
+	link := "https://www.worldcubeassociation.org/competitions/TestOpen2026/registrations"
+	body := get(t, h, "/?id="+url.QueryEscape(link)+"&refresh=1").Body.String()
+	assertContains(t, body, `value="TestOpen2026"`, `<iframe src="/pdf?id=TestOpen2026&file=first-timer"`)
+	if gen.calls["TestOpen2026"] != 1 || len(gen.calls) != 1 {
+		t.Errorf("generator calls %v, want only TestOpen2026 once", gen.calls)
+	}
+	for _, path := range []string{"/pdf?file=returner&id=", "/zip?id="} {
+		if rec := get(t, h, path+url.QueryEscape(link)); rec.Code != http.StatusOK {
+			t.Errorf("%s<link>: status %d", path, rec.Code)
+		}
+	}
+}
+
 func TestIndexShowsError(t *testing.T) {
 	h, _ := newTestServer()
 	rec := get(t, h, "/?id=NoSuchComp&refresh=1")
@@ -128,6 +216,24 @@ func TestIndexShowsError(t *testing.T) {
 	assertContains(t, body, "Could not load the competition.", "HTTP 404")
 	if strings.Contains(body, "<iframe") {
 		t.Error("preview shown for a failed competition")
+	}
+}
+
+func TestAssets(t *testing.T) {
+	h, _ := newTestServer()
+	body := get(t, h, "/").Body.String()
+	assertContains(t, body, `<link rel="stylesheet" href="assets/style.css">`, `<script src="assets/theme.js"></script>`)
+	for path, want := range map[string]string{
+		"/assets/style.css": "--accent-fill",
+		"/assets/theme.js":  "data-set-theme",
+	} {
+		rec := get(t, h, path)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s: status %d, body has %q: %v", path, rec.Code, want, strings.Contains(rec.Body.String(), want))
+		}
+	}
+	if rec := get(t, h, "/assets/nope.css"); rec.Code != http.StatusNotFound {
+		t.Errorf("missing asset: status %d, want 404", rec.Code)
 	}
 }
 
